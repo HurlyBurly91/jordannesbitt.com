@@ -13,6 +13,7 @@ live use:
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import re
 import sys
@@ -108,6 +109,7 @@ class Validator(_core.Validator):
             ledger,
             task_by_id,
         )
+        self._validate_transition(ledger, task_by_id)
 
         return self._sorted_diagnostics()
 
@@ -292,6 +294,8 @@ class Validator(_core.Validator):
                     f"completed external verification {task.task_id} requires Result",
                 )
                 continue
+            if len(results) > 1:
+                continue  # Core E078 already rejects ambiguous results.
 
             result_is_pass = results[0].value.upper().startswith("PASS")
             if conclusion.value == "SUCCESS":
@@ -309,9 +313,6 @@ class Validator(_core.Validator):
                     task.line,
                     f"non-success external verification {task.task_id} may not be VERIFIED or PASS",
                 )
-
-    def _dependency_refs(self, task: Task) -> list[tuple[str, int]]:
-        return self._refs([*task.values("Requires"), *task.values("Blocked-By")])
 
     def _task_depends_on(
         self,
@@ -441,6 +442,35 @@ class Validator(_core.Validator):
 
         visit(gate)
 
+    def _validate_review_file(self, ledger: ParsedLedger, gate: Task, target: str) -> None:
+        """Opt-in local generated file identity. Never execute an artifact."""
+        try:
+            match = re.fullmatch(r"sha256:([0-9a-f]{64}) (.+)", target)
+            if not match or gate.continuations.get("Human-Target"):
+                raise ValueError("expected sha256:<digest> <project-relative file>")
+            expected, name = match.groups()
+            relative = Path(name)
+            if (not name.isprintable() or name != name.strip() or "\\" in name or ":" in name
+                    or relative.is_absolute() or relative.as_posix() != name
+                    or set(relative.parts) & {".git", "..", ".durable-state", ".dsm-runs",
+                                              ".dsm-scratch", ".experience-index"}):
+                raise ValueError("unsafe or disposable path")
+            path = self.root / name
+            if path.resolve(strict=True) != path or not path.is_file() or path.stat().st_nlink != 1:
+                raise ValueError("expected a single-link regular file without symlinks")
+            if (self.root / ".git").exists():
+                if (self._run_git(["--literal-pathspecs", "ls-files", "-z", "--", name]) != b""
+                        or self._run_git(["check-ignore", "-q", "--", name]) is None):
+                    raise ValueError("generated review file must be ignored and untracked")
+            digest = hashlib.sha256()
+            with path.open("rb") as stream:
+                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(chunk)
+            if digest.hexdigest() != expected:
+                raise ValueError("digest mismatch")
+        except (ValueError, OSError, RuntimeError) as exc:
+            self.error("E139", ledger.path, gate.line, f"{gate.task_id} invalid review file: {exc}")
+
     def _validate_human_gate_readiness(
         self,
         status_path: Path,
@@ -456,6 +486,21 @@ class Validator(_core.Validator):
         if gate is None:
             return
 
+        self._validate_human_target(ledger.path, gate)
+        if any(name in gate.fields for name in ("Human-Decision", "Decision-Source", "Result", "Superseded-By")):
+            self.error("E138", ledger.path, gate.line,
+                       f"{gate.task_id} already has a disposition; select a fresh pending gate")
+        target = gate.first("Human-Target")
+        if target and target.value.lower().startswith("sha256:"):
+            self._validate_review_file(ledger, gate, target.value)
+            uncovered = {ref for ref, _ in self._refs(gate.values("Covers"))}
+            for ref, _ in self._refs(gate.values("Requires")):
+                prerequisite = task_by_id.get(ref)
+                if prerequisite and prerequisite.kind == "V" and prerequisite.marker == "x":
+                    uncovered.difference_update(key for key, _ in self._refs(prerequisite.values("Covers")))
+            if uncovered:
+                self.error("E138", ledger.path, gate.line,
+                           f"{gate.task_id} needs direct verified file checks for {', '.join(sorted(uncovered))}")
         active_request = status.get("Active-Request")
         gate_request = self._request_group(gate.task_id)
         if (

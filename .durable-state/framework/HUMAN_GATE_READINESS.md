@@ -26,11 +26,13 @@ When `Phase: HUMAN_VERIFICATION`:
 1. A specific pending `[H]` task is selected.
 2. `Active-Request` identifies the request group containing that selected gate.
 3. Every transitive `Requires:` and `Blocked-By:` prerequisite of the selected
-   gate is `VERIFIED` or `SUPERSEDED`.
+   gate is verified, following superseded IDs to all replacements.
 4. No unresolved `Dxx` or `Vxx` task remains in the active request unless it is
    explicitly downstream of the selected human gate.
-5. The artifact, environment, build, commit, or deployed/published revision the
-   human will inspect is durably identified.
+5. One `Human-Target:` on the selected gate identifies the accessible artifact,
+   environment, build, commit, or deployed/published revision. Selected review
+   media is promoted out of disposable scratch and protected while unresolved,
+   including through agent/session end and reboot, under `ARTIFACT_LIFECYCLE.md`.
 6. Repository-specific publication or synchronization requirements are complete
    when the human check depends on committed, pushed, deployed, or otherwise
    externally materialized work.
@@ -49,6 +51,13 @@ FOLLOW_UP
 Do not add a generic `PUBLICATION` phase merely to represent this boundary.
 Publication/checkpoint work is an ordinary `Dxx`/`Vxx` prerequisite whose
 completion makes the human gate ready.
+
+A reported screenshot, clip or trace path is not readiness if cleanup or a
+reboot can remove it before inspection. Record the persistent target, identity,
+owning gate and release condition in the existing gate/evidence record. No
+wall-clock expiry may silently remove an unresolved human target. After explicit
+acceptance, rejection, cancellation or supersession, retain agreed evidence or
+release the review-only copy; do not automatically keep every capture forever.
 
 ## Selecting the gate
 
@@ -98,6 +107,7 @@ task because it records actual commands and repository state:
     - does not establish the human-visible acceptance result
 
 - [H] M18-R1-H01 inspect the exact published target
+  Human-Target: <published release identifier and exact revision>
   Requires:
     - M18-R13-V02
   Covers:
@@ -143,7 +153,7 @@ verification, checkpointing, or publication is actively occurring.
 
 ## Deterministic validation
 
-Schema-2 framework 1.1.3 adds these checks:
+Schema 2 readiness diagnostics:
 
 ```text
 E131  no unambiguous pending human gate is selected
@@ -152,7 +162,37 @@ E133  Active-Request does not match the selected gate's request
 E134  selected gate has an unresolved transitive prerequisite
 E135  active request contains unresolved pre-gate D/V work
 E136  selected gate prerequisite graph contains a cycle
+E137  missing, ambiguous or unresolved Human-Target
+E138  prior disposition on selected gate or missing direct review-file coverage
+E139  invalid, unavailable or changed local review file
 ```
+
+For a review of current local material, use the complete `fingerprint` value
+as `Human-Target:`. For a fixed external target, record the immutable identity
+and where to inspect it. Verify accessibility and identity separately. When
+relying on acceptance, check the actual human decision for that scope and
+target. Preserve the original decision and obtain fresh review for a changed
+target. See `SCHEMAS.md` §8 for comparing the handoff.
+
+For **one generated local file** under review, the optional form is:
+
+```text
+Human-Target: sha256:<64 lowercase hex digits> .dsm-review/sample.png
+```
+
+Use the actual SHA-256 and a project-relative path on one line. Keep it
+outside scratch and management directories. While selected the file must
+exist, be regular, have one link and no symlink components, and in Git be
+ignored and untracked. List completed V checks directly in `Requires:` that
+together cover every requirement in `Covers:`. Check the producer, behavior,
+actual inputs and file identity in those checks. The validator compares bytes
+and declared links; it cannot determine what a command actually tested.
+Reconfirm the exact bytes at decision time. A digest alone cannot establish
+accessibility on another machine or ongoing availability after review.
+
+Keep decision, source, result and supersession fields off the selected
+pending gate. Retain a rejection with its target, source and scope. Prepare
+a new gate for a revised target and link supersession where applicable.
 
 The validator deliberately does not infer whether a Git push, deployment, or
 external publication is required. Repository policy must express that

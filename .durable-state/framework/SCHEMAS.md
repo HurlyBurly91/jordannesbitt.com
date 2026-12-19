@@ -211,6 +211,26 @@ Task states:
 [-] SUPERSEDED
 ```
 
+### Request objective
+
+Put the user's goal immediately under each new request heading. Example:
+
+```markdown
+## M04-R3 — Investigate a regression
+
+Objective: Identify why the export changed.
+Source: USER, request to explain the regression
+Constraints:
+  - Local investigation only. Do not publish a new build.
+Acceptance: Reproduce the difference and identify its cause.
+```
+
+Once `Objective:` appears, give one concrete value each for `Objective:`,
+`Source:` and `Acceptance:` (`E045`). Omit `Constraints:` if none apply.
+Keep material obligations as individual R/P tasks, plans as D tasks. Leave
+legacy groups intact. On a material change, preserve the original group and
+use a new request with explicit supersession and the actual instruction.
+
 ### Explicit evidence coverage
 
 A material explicit requirement or preservation constraint may identify planned
@@ -234,6 +254,11 @@ evidence while open. It must identify completed evidence before it is marked
 
 Every `Verified-By` target is a `Vxx` or `Hxx` task. The evidence task records
 the reverse edge through `Covers:`. The two directions must agree.
+
+Each `Vxx` has at most one value each for `Result`, `Repository-State` and
+`Evidence-Mode`. Each `Hxx` has at most one `Human-Decision`. Repeated values,
+including list entries, are ambiguous even when identical (`E078`). Preserve
+distinct executions and decisions separately, including failed attempts.
 
 Automated evidence:
 
@@ -276,7 +301,9 @@ A `Requires` or `Blocked-By` dependency on an earlier requirement
 preserves ordering without importing that requirement's historical
 `Verified-By` chain. Explicitly citing an earlier `Vxx` from unfinished
 work or a selected human gate requests current applicability, and
-`W082`/`W083` remain blocking in strict mode when stale. The selected
+`W082`/`W083` remain blocking in strict mode when stale. An unavailable
+commit (`W081`) or material comparison or fingerprint (`W084`) also blocks
+strict validation. Restore access or generate new evidence. The selected
 human gate must list its required automated qualification evidence as
 explicit `Requires:` prerequisites, not assume old PASS records are current.
 
@@ -291,6 +318,7 @@ Human evidence:
 
 ```markdown
 - [x] M04-R3-H01 <human verification>
+  Human-Target: <exact identity of the reviewed target>
   Covers:
     - M04-R3-01
   Gate: HUMAN
@@ -302,6 +330,16 @@ Human evidence:
 
 Before acceptance, use `[H]` and omit the decision fields. Automated success
 cannot substitute for the human decision.
+`Human-Target:` and `Decision-Source:` each have at most one value. A selected
+gate (including an inferred one) or accepted gate cited as current evidence
+requires a concrete target (`E137`). Existing historical decisions need no
+invented target. A value starting with `HEAD=` must be a complete repository
+fingerprint and triggers the same material freshness checks as `Repository-State`.
+For a selected generated file, `sha256:<64 lowercase hex digits> <relative path>`
+also checks the local bytes and direct automated coverage. See
+`HUMAN_GATE_READINESS.md` for restrictions. Other values are descriptive:
+a reader must verify identity and accessibility. Recheck the original decision,
+scope and actual target before reusing any historical acceptance.
 
 ### Explicitly limited migration compatibility
 
@@ -326,6 +364,9 @@ in the named archive. It cannot establish that the historical test actually ran
 or passed. This is **provenance preservation**, not a substitute for the normal
 `Command`, `Oracle`, `Expected`, and `Repository-State` required of new
 automated verification. New tests must never use `HISTORICAL_RECORDED`.
+Using such a record as current evidence, directly or through a prerequisite
+chain, is an error (`E079`). Retain the archive link and point current work
+at a new, independently recorded `Vxx`.
 
 An inherited unresolved `Hxx` gate may cover an archived requirement without
 copying all historical task entries back into the bounded live ledger:
@@ -376,19 +417,15 @@ Ordinary derived implementation or investigation work remains a `Dxx` task:
 ```markdown
 - [~] M04-R3-D01 <derived implementation or investigation task>
   Source: DERIVED
-  Requires:
-    - M04-R3-01
-  Next:
-    - <compact next action or decision>
+  Next: <compact next action or decision>
 ```
 
 When a conclusion materially controls later strategy, type it on the same task:
 
 ```markdown
-- [x] M04-R3-D02 <decision-shaping investigation>
+- [~] M04-R3-D02 <decision-shaping investigation>
   Source: DERIVED
-  Requires:
-    - M04-R3-01
+  Requires: M04-R3-D01
   Conclusion: <precise bounded statement>
   Conclusion-Status: OBSERVED
   Conclusion-Scope: <configuration, inputs, budget, repository state, exclusions>
@@ -422,6 +459,24 @@ observation and do not create a separate claims ledger.
 
 ### References and bindings
 
+`Requires:` and `Blocked-By:` task IDs impose execution order. Use `Requires:`
+for a prerequisite that must finish first. Putting a still-open requirement
+there prevents completing the work that implements it. Use `Source:` or the
+task description for context instead. Use inline IDs or Markdown list items:
+
+```markdown
+  Requires: M04-R3-V01, M04-R3-V02
+  Blocked-By:
+    - M04-R3-H01
+```
+
+Bare indented IDs in these fields or `Superseded-By:` are ambiguous (`E063`).
+A completed task cannot depend on unfinished work, a pending decision or a
+cycle, including indirectly (`E062`). A superseded prerequisite redirects to
+**every** replacement. Terminal work still needs to satisfy its own evidence
+contract. The check covers declared task IDs; descriptive text cannot enforce
+an external wait, a date, or a permission boundary.
+
 Material fields include:
 
 ```text
@@ -442,6 +497,7 @@ Verified-By:
 Covers:
 Gate:
 Human-Decision:
+Human-Target:
 Decision-Source:
 Conclusion:
 Conclusion-Status:
@@ -452,11 +508,16 @@ Conclusion-Recheck-On:
 ```
 
 Supersession is bidirectional: the old ID names `Superseded-By`, and the new ID
-names `Supersedes`. IDs never silently change meaning.
+names `Supersedes`. Following `Superseded-By` must never return to an earlier
+ID in the same chain (`E113`). Splits and merges are allowed. IDs never
+silently change meaning.
 
 Facts are preferred over narration. One investigative `Dxx` may own many trials.
-Keep exhaustive data in generated artifacts; persist decisive evidence,
-reproduction reference, conclusion, uncertainty, and next direction.
+Capture machine-readable data for actual consumers; generated payloads are
+temporary by default under `ARTIFACT_LIFECYCLE.md`. Preserve decisive results,
+commands, identities, required evidence, failures and contradictions; complete
+consumers and record results before disposing of owned scratch. Keep the ledger
+to reproduction references, conclusions, uncertainty and next direction.
 
 At milestone closeout move durable history into `records/` and reset the ledger
 to bounded live state.
@@ -515,6 +576,25 @@ than silent rewrites.
 Historical evidence is not automatically current evidence.
 
 ## 7. `experiences/` — selected evaluated precedent
+
+The first `STATUS.md` YAML header owns the optional, case-sensitive switch:
+
+```yaml
+Experience-Retrieval: DISABLED
+```
+
+| Header | Behavior |
+| --- | --- |
+| Omitted or `DISABLED` | Skip precedent lookup, application, usefulness evaluation, telemetry and new retention. Preserve stored history. |
+| `ENABLED` | Allow selective retrieval and retention under the rules below. Missing or empty stores supply no precedent. |
+
+Keep the setting across milestones. A store, index, older record or wrapper
+cannot opt in. Reject duplicate fields (`E013`), invalid casing or values
+(`E043`) and declarations in the `TASKS.md` header (`E044`). A valid
+`validate --json` result reports `experience_retrieval` as the effective
+setting; failed validation reports `null`. Reconcile any conflict with local
+policy before using precedent. The validator checks the declaration only;
+agent behavior requires separate observation.
 
 Canonical stores:
 
@@ -708,3 +788,66 @@ selected gate, and other material uncertainty such as unverified strong negative
 conclusions. `--strict` promotes them to failure and remains required before
 milestone closeout and schema migration; unreferenced historical evidence does
 not fail merely because later code changed.
+
+In a Git project `E064` flags tracked or staged files in the reserved
+generated locations listed in `ARTIFACT_LIFECYCLE.md`, or an unreadable index.
+Check before committing. Validation never alters the index or installs hooks.
+
+### Comparing a handoff
+
+For a project at a Git worktree root, use the commit ID supplied by a reviewer
+or controlling environment. Prefer the full object ID from the last reviewed
+state in this history. Keep the pin outside the agent's proposed changes.
+
+```bash
+bin/durable-state validate --against "$REVIEWED_COMMIT" --strict --json .
+git diff "$REVIEWED_COMMIT" -- STATUS.md TASKS.md records/
+```
+
+The CLI compares committed and local changes together against that commit.
+It accepts a unique hexadecimal commit ID (at least seven digits) in HEAD's
+ancestry. `compared_commit` reports the resolved ID in JSON. An unreadable
+comparison fails (`E160`). Without `--against`, only the current snapshot is
+checked. The existing material fingerprint deliberately excludes ledger files.
+
+* Archive only reviewed, independently closed work. Keep the heading and text
+  before the first task with each archived request. Removing an objective
+  (`E161`) or dropping any ID including a derived task (`E162`) fails.
+  For a move, **stage the archive first**. Only newly recorded task declarations in
+  changed, Git-tracked `records/**/*.md` files count, including direct children.
+  Retain the original IDs, text and evidence. Keep unresolved items live.
+  A fenced example, unrelated old copy, ambiguous move or rewritten archived
+  obligation cannot explain a deletion (`E164`). Complete resolution and
+  review in live state first. A move must preserve the prior terminal marker,
+  title, fields and continuation text. Check exact bytes, recoverability and
+  independence separately. Keep anything needed for ongoing work live.
+* Preserve results including failures, their execution details and accepted
+  decision records and rejections (`E165`, `E166`). Extending the coverage
+  of a previous PASS requires new evidence. Use a new V for a new run and a new H
+  for a changed review. Preserve the original text of covered requirements:
+  changing the meaning under an accepted ID would transfer approval to a
+  different task. Record a human decision against the target presented
+  for review. An acceptance appearing since the checkpoint requires independent
+  confirmation (`W166`), including when first recorded in an archive.
+* Review changed request text, new groups without objectives, R/P titles,
+  requirements, sources, permissions, retitled or reduced open derived duties,
+  or newly enabled retrieval (`W161`),
+  removed links (`W162`), changes in supersession (`W163`) and changed pending
+  review scope (`W164`). Warnings stop `--strict`. Inspect the diff alongside
+  the original instruction. Correct mistakes; for legitimate changes the reviewer
+  can establish a new trusted checkpoint after reviewing the exact changes.
+  Never select a newer base just to clear a warning.
+* Inspect every newly completed D task. `W167` flags closing an existing duty
+  without a newly completed V/H in the same request group. Adding a progress
+  note does not clear it. `I167` identifies newly created completed tasks
+  and closures alongside new checks. A check in the same group might be
+  unrelated. Confirm that each specific duty was fulfilled.
+* Status edits (`I160`) and adding or removing one final period in an otherwise
+  unchanged live requirement title (`I161`) are informational. Reconcile the
+  next action with the actual user objective even if validation succeeds.
+
+This compares two endpoints. It cannot recover an instruction never recorded,
+interpret arbitrary prose, authenticate a decision source or inspect external
+effects. Enforce authority at the action itself. Use a trusted validator and
+caller when enforcement matters; neither the ledger nor a successful exit
+authorizes an action.

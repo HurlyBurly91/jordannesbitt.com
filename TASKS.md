@@ -7,7 +7,6 @@ Phase: FOLLOW_UP
 Active-Request: M09-R25
 Spec: milestones/M09-content-acceptance.md
 Ledger: TASKS.md
-Experience-Retrieval: disabled
 ```
 
 This is the bounded schema-2 live execution ledger.

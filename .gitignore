@@ -5,3 +5,4 @@ dist/
 .experience-index/
 experience-index.sqlite
 experience-vectors.bin
+/.dsm-review/

@@ -81,7 +81,7 @@ if (errors.length === 0) {
   const tasksText = await text("TASKS.md");
   const status = header(statusText, "STATUS.md");
   const tasks = header(tasksText, "TASKS.md");
-  for (const key of ["Milestone", "State", "Phase", "Active-Request", "Next-Gate", "Spec", "Ledger", "Experience-Retrieval"]) {
+  for (const key of ["Milestone", "State", "Phase", "Active-Request", "Next-Gate", "Spec", "Ledger"]) {
     if ((status[key] ?? null) !== (tasks[key] ?? null)) errors.push(`STATUS/TASKS mismatch for ${key}: ${status[key]} vs ${tasks[key]}`);
   }
   if (!["NOT_STARTED", "ACTIVE", "BLOCKED", "COMPLETE"].includes(status.State)) errors.push(`Invalid milestone State: ${status.State}`);
@@ -91,7 +91,8 @@ if (errors.length === 0) {
   }
   if (status.Spec && !await exists(status.Spec)) errors.push(`Missing active milestone specification: ${status.Spec}`);
   if (status.Ledger !== "TASKS.md") errors.push(`Unexpected Ledger: ${status.Ledger}`);
-  if (status["Experience-Retrieval"] !== "disabled") errors.push("Experience retrieval must remain disabled unless a later explicit project decision changes it");
+  if (Object.hasOwn(tasks, "Experience-Retrieval")) errors.push("Experience-Retrieval belongs only in STATUS.md");
+  if (status["Experience-Retrieval"] !== "DISABLED") errors.push("Experience retrieval must remain disabled unless a later explicit project decision changes it");
   if (status["Active-Request"]) {
     const escaped=status["Active-Request"].replace(/[.*+?^$\{\}()|[\]\\]/g,"\\$&");
     if (!new RegExp(`^## ${escaped} — `,"m").test(tasksText)) errors.push(`Active request ${status["Active-Request"]} has no TASKS.md request heading`);

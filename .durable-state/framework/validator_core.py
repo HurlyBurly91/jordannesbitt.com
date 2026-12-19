@@ -16,11 +16,18 @@ import re
 import stat
 import subprocess
 import sys
+from collections import Counter
 from dataclasses import dataclass, field
+from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 from typing import Iterable, Sequence
 
 SUPPORTED_SCHEMA_VERSION = "2"
+EXPERIENCE_FIELD = "Experience-Retrieval"
+GENERATED_PATHS = (
+    ".dsm-scratch", ".dsm-runs", ".dsm-review", ".experience-index",
+    "experience-index.sqlite", "experience-vectors.bin",
+)
 
 # A milestone may have a stable uppercase suffix, e.g. M14A.
 # Use one grammar for headers, task IDs, references and request headings.
@@ -109,6 +116,7 @@ class Task:
     request: str
     line: int
     fields: dict[str, list[FieldValue]] = field(default_factory=dict)
+    continuations: dict[str, list[str]] = field(default_factory=dict)
 
     @property
     def kind(self) -> str:
@@ -120,6 +128,10 @@ class Task:
 
     def strings(self, name: str) -> list[str]:
         return [item.value for item in self.values(name)]
+
+    def content(self, name: str) -> tuple[list[str], list[str]]:
+        """Preserve wrapped prose for comparison without interpreting it as a scalar."""
+        return self.strings(name), self.continuations.get(name, [])
 
     def first(self, name: str) -> FieldValue | None:
         values = self.values(name)
@@ -150,6 +162,8 @@ class ParsedLedger:
     header: dict[str, FieldValue]
     requests: dict[str, int]
     tasks: list[Task]
+    # Request heading and pre-task text, independent of changing work items.
+    intent: dict[str, list[str]] = field(default_factory=dict)
 
 
 class Validator:
@@ -159,11 +173,15 @@ class Validator:
         *,
         strict: bool = False,
         target_schema: str | None = None,
+        against: str | None = None,
     ) -> None:
         self.root = root.resolve()
         self.strict = strict
         self.target_schema = target_schema
+        self.against = against
+        self.compared_commit: str | None = None
         self.diagnostics: list[Diagnostic] = []
+        self._experience_retrieval: str | None = None
         self._git_head: str | None = None
         self._material_dirty: bool | None = None
         self._worktree_fingerprints: dict[str, str] = {}
@@ -211,6 +229,7 @@ class Validator:
         self._validate_supersession(ledger, task_by_id)
         self._validate_file_bindings(ledger)
         self._validate_completion(ledger)
+        self._validate_transition(ledger, task_by_id)
 
         return self._sorted_diagnostics()
 
@@ -224,6 +243,11 @@ class Validator:
         if any(item.severity == "ERROR" for item in self.diagnostics):
             return True
         return self.strict and any(item.severity == "WARNING" for item in self.diagnostics)
+
+    @property
+    def experience_retrieval(self) -> str | None:
+        """A failed validation never conveys permission to use precedents."""
+        return None if self.failed() else self._experience_retrieval
 
     def _validate_manifest_schema(self) -> None:
         manifest = self.root / ".durable-state" / "MANIFEST"
@@ -266,6 +290,9 @@ class Validator:
             self.error("E011", path, 1, f"cannot read UTF-8 file: {exc}")
             return None
 
+        return self._header_from_lines(path, lines)
+
+    def _header_from_lines(self, path: Path, lines: list[str]) -> dict[str, FieldValue] | None:
         in_yaml = False
         found_yaml = False
         header: dict[str, FieldValue] = {}
@@ -303,7 +330,14 @@ class Validator:
             self.error("E015", path, 1, f"cannot read UTF-8 file: {exc}")
             return None
 
+        return self._ledger_from_lines(path, lines, header)
+
+    def _ledger_from_lines(
+        self, path: Path, lines: list[str], header: dict[str, FieldValue], *, archive: bool = False
+    ) -> ParsedLedger:
         requests: dict[str, int] = {}
+        intent: dict[str, list[str]] = {}
+        preamble: list[str] | None = None
         tasks: list[Task] = []
         current_request: str | None = None
         current_task: Task | None = None
@@ -328,11 +362,13 @@ class Validator:
                         "E020", path, line_number, f"duplicate request heading {current_request}"
                     )
                 requests[current_request] = line_number
+                preamble = intent[current_request] = [request_match.group(2)]
                 current_task = None
                 current_list_field = None
                 continue
 
             if raw.startswith("## "):
+                preamble = None
                 in_inherited_section = raw.strip() == "## Inherited unresolved human gates"
                 current_request = None
                 current_task = None
@@ -341,6 +377,7 @@ class Validator:
 
             task_match = TASK_LINE_RE.match(raw)
             if task_match:
+                preamble = None
                 marker, task_id, title = task_match.groups()
                 request = task_id.rsplit("-", 1)[0]
                 current_task = Task(
@@ -352,6 +389,8 @@ class Validator:
                 )
                 tasks.append(current_task)
                 current_list_field = None
+                if archive:
+                    continue  # A provenance record may contain a single task fragment.
                 if current_request is None and not (in_inherited_section and current_task.kind == "H"):
                     self.error("E021", path, line_number, f"task {task_id} is outside a request group")
                 elif current_request is not None and current_request != request and not (
@@ -366,6 +405,8 @@ class Validator:
                 continue
 
             if current_task is None:
+                if preamble is not None and stripped:
+                    preamble.append(stripped)
                 continue
 
             field_match = FIELD_RE.match(raw)
@@ -390,8 +431,21 @@ class Validator:
             if stripped and not raw.startswith((" ", "\t")):
                 current_task = None
                 current_list_field = None
+            elif stripped:
+                current_task.continuations.setdefault(current_list_field or "", []).append(stripped)
 
-        return ParsedLedger(path=path, header=header, requests=requests, tasks=tasks)
+        return ParsedLedger(path, header, requests, tasks, intent)
+
+    def _validate_objectives(self, ledger: ParsedLedger) -> None:
+        for request, block in ledger.intent.items():
+            if not any(line.startswith("Objective:") for line in block[1:]):
+                continue  # Legacy request without a structured objective.
+            for key in ("Objective", "Source", "Acceptance"):
+                values = [line.split(":", 1)[1].strip() for line in block[1:]
+                          if line.startswith(key + ":")]
+                if len(values) != 1 or self._placeholder(values[0]) or values[0].upper() == "UNKNOWN":
+                    self.error("E045", ledger.path, ledger.requests[request],
+                               f"{request} requires one concrete {key} in its request block")
 
     @staticmethod
     def _placeholder(value: str) -> bool:
@@ -428,6 +482,25 @@ class Validator:
         for key in ("Milestone", "State"):
             self._required_header(status_path, status, key)
             self._required_header(tasks_path, ledger.header, key)
+
+        # Schema 2 predates this opt-in. Never infer it from store contents.
+        self._experience_retrieval = "DISABLED"
+        for path, header in ((status_path, status), (tasks_path, ledger.header)):
+            for name, setting in header.items():
+                if name.casefold() != EXPERIENCE_FIELD.casefold():
+                    continue
+                if path == tasks_path:
+                    self.error(
+                        "E044", path, setting.line,
+                        f"{EXPERIENCE_FIELD} belongs only in the STATUS.md header",
+                    )
+                elif name != EXPERIENCE_FIELD or setting.value not in {"ENABLED", "DISABLED"}:
+                    self.error(
+                        "E043", path, setting.line,
+                        f"use {EXPERIENCE_FIELD}: ENABLED or DISABLED (case-sensitive)",
+                    )
+                else:
+                    self._experience_retrieval = setting.value
 
         milestone = status.get("Milestone")
         state = status.get("State")
@@ -513,6 +586,7 @@ class Validator:
                 self.error("E042", status_path, item.line, f"{key} target does not exist: {item.value}")
 
     def _validate_task_identity(self, ledger: ParsedLedger) -> dict[str, Task]:
+        self._validate_objectives(ledger)
         task_by_id: dict[str, Task] = {}
         milestone = ledger.header.get("Milestone")
         state = ledger.header.get("State")
@@ -613,6 +687,10 @@ class Validator:
 
     def _validate_references(self, ledger: ParsedLedger, task_by_id: dict[str, Task]) -> None:
         for task in ledger.tasks:
+            for name in ("Requires", "Blocked-By", "Superseded-By"):
+                if any(TASK_REF_RE.search(line) for line in task.continuations.get(name, [])):
+                    self.error("E063", ledger.path, task.line,
+                               f"{task.task_id} ambiguous {name}; use inline IDs or list items")
             for field_name in REFERENCE_FIELDS:
                 for ref, line in self._refs(task.values(field_name)):
                     if ref not in task_by_id:
@@ -773,7 +851,7 @@ class Validator:
         ledger: ParsedLedger,
         task_by_id: dict[str, Task],
         status_header: dict[str, FieldValue],
-    ) -> set[str]:
+    ) -> set[str] | None:
         """Select evidence whose present-day applicability is explicitly claimed.
 
         Check V evidence explicitly referenced by unfinished non-human work,
@@ -786,9 +864,13 @@ class Validator:
         A selected human gate (explicit or sole pending) contributes evidence
         only during HUMAN_VERIFICATION. Follow explicit Requires/Blocked-By
         dependencies, but never import an old requirement's Verified-By chain.
-        Inconsistent active-request metadata retains conservative checking.
+        None requests conservative fingerprint checks when the active request
+        is unavailable. That fallback does not assert reuse of archive records.
         """
-        all_evidence = {task.task_id for task in ledger.tasks if task.kind == "V"}
+        all_evidence = {
+            task.task_id for task in ledger.tasks
+            if task.kind == "V" or (task.kind == "H" and task.marker == "x")
+        }
         active = ledger.header.get("Active-Request")
         status_active = status_header.get("Active-Request")
         if (
@@ -797,7 +879,7 @@ class Validator:
             or active.value != status_active.value
             or not REQUEST_RE.fullmatch(active.value)
         ):
-            return all_evidence
+            return None
 
         request_tasks = [
             task for task in ledger.tasks
@@ -805,7 +887,7 @@ class Validator:
             or task.request.startswith(active.value + "-F")
         ]
         if not request_tasks:
-            return all_evidence
+            return None
 
         # Completed work, including V records in this request, is historical
         # until unfinished work explicitly cites it as currently applicable.
@@ -839,10 +921,16 @@ class Validator:
         visited: set[str] = set()
         while pending:
             task = pending.pop()
-            if task.task_id in visited or task.marker == "-":
+            if task.task_id in visited:
                 continue
             visited.add(task.task_id)
+            if task.marker == "-":
+                pending.extend(task_by_id[key] for key, _ in self._refs(task.values("Superseded-By"))
+                               if key in task_by_id)
+                continue
             if task.kind == "H" and task is not selected:
+                if task.marker == "x":
+                    current_evidence.add(task.task_id)
                 continue
             if task.kind == "V":
                 current_evidence.add(task.task_id)
@@ -866,6 +954,20 @@ class Validator:
             if task.kind not in {"V", "H"}:
                 continue
 
+            # Repeated fields and lists both produce multiple parsed values.
+            # Never let their order decide the outcome or candidate identity.
+            scalar_fields = (
+                ("Result", "Repository-State", "Evidence-Mode")
+                if task.kind == "V" else ("Human-Decision", "Human-Target", "Decision-Source")
+            )
+            for name in scalar_fields:
+                values = task.values(name)
+                if len(values) > 1:
+                    self.error(
+                        "E078", ledger.path, values[1].line,
+                        f"{task.task_id} may record only one {name} value",
+                    )
+
             gate_values = self._require_task_field(ledger, task, "Gate", "E080")
             gate = gate_values[0].value if gate_values else None
             if gate and gate not in ALLOWED_GATES:
@@ -884,8 +986,22 @@ class Validator:
                             "E084", ledger.path, oracle_values[0].line, f"invalid Oracle {oracle!r}"
                         )
                 if task.marker == "x":
+                    result_values = self._require_task_field(ledger, task, "Result", "E088")
+                    self._require_task_field(ledger, task, "Limitations", "E096")
+                    if len(result_values) == 1 and not result_values[0].value.upper().startswith("PASS"):
+                        self.error(
+                            "E090", ledger.path, result_values[0].line,
+                            f"verified V task {task.task_id} must record a PASS result",
+                        )
+                    selected = current_evidence_ids is not None and task.task_id in current_evidence_ids
                     mode = task.first("Evidence-Mode")
                     if mode is not None and mode.value == "HISTORICAL_RECORDED":
+                        if selected:
+                            self.error(
+                                "E079", ledger.path, mode.line,
+                                f"{task.task_id} HISTORICAL_RECORDED cannot qualify current work; "
+                                "record and reference a new verification",
+                            )
                         source_values = self._require_task_field(
                             ledger, task, "Evidence-Source", "E097"
                         )
@@ -896,15 +1012,6 @@ class Validator:
                                 "E098", ledger.path, source_values[0].line,
                                 f"{task.task_id} is not recorded as verified in its archival source",
                             )
-                        result_values = self._require_task_field(
-                            ledger, task, "Result", "E088"
-                        )
-                        self._require_task_field(ledger, task, "Limitations", "E096")
-                        if result_values and not result_values[0].value.upper().startswith("PASS"):
-                            self.error(
-                                "E090", ledger.path, result_values[0].line,
-                                f"{task.task_id} historical result must begin PASS",
-                            )
                     else:
                         if mode is not None:
                             self.error(
@@ -914,17 +1021,10 @@ class Validator:
                         self._require_task_field(ledger, task, "Command", "E085")
                         self._require_task_field(ledger, task, "Oracle", "E086")
                         self._require_task_field(ledger, task, "Expected", "E087")
-                        result_values = self._require_task_field(ledger, task, "Result", "E088")
                         repository_values = self._require_task_field(
                             ledger, task, "Repository-State", "E089"
                         )
-                        self._require_task_field(ledger, task, "Limitations", "E096")
-                        if result_values and not result_values[0].value.upper().startswith("PASS"):
-                            self.error(
-                                "E090", ledger.path, result_values[0].line,
-                                f"verified V task {task.task_id} must record a PASS result",
-                            )
-                        if repository_values and task.task_id in current_evidence_ids:
+                        if len(repository_values) == 1 and (selected or current_evidence_ids is None):
                             self._validate_repository_state_value(
                                 ledger.path, repository_values[0], task.task_id
                             )
@@ -940,11 +1040,13 @@ class Validator:
 
             if task.kind == "H":
                 if task.marker == "x":
+                    if current_evidence_ids and task.task_id in current_evidence_ids:
+                        self._validate_human_target(ledger.path, task)
                     decision_values = self._require_task_field(
                         ledger, task, "Human-Decision", "E091"
                     )
                     self._require_task_field(ledger, task, "Decision-Source", "E092")
-                    if decision_values and decision_values[0].value != "ACCEPTED":
+                    if len(decision_values) == 1 and decision_values[0].value != "ACCEPTED":
                         self.error(
                             "E093",
                             ledger.path,
@@ -991,7 +1093,13 @@ class Validator:
             return
 
         if clean_match:
-            if self.material_changed_since(recorded_head):
+            changed = self.material_changed_since(recorded_head)
+            if changed is None:
+                self.warning(
+                    "W084", path, value.line,
+                    f"{task_id} cannot verify material changes since {recorded_head}",
+                )
+            elif changed:
                 self.warning(
                     "W082",
                     path,
@@ -1003,7 +1111,12 @@ class Validator:
         assert dirty_match is not None
         current_diff = self.worktree_fingerprint(recorded_head)
         recorded_diff = dirty_match.group(2).lower()
-        if current_diff and current_diff != recorded_diff:
+        if current_diff is None:
+            self.warning(
+                "W084", path, value.line,
+                f"{task_id} cannot calculate material-worktree fingerprint against {recorded_head}",
+            )
+        elif current_diff != recorded_diff:
             self.warning(
                 "W083",
                 path,
@@ -1073,6 +1186,7 @@ class Validator:
                     )
 
     def _validate_supersession(self, ledger: ParsedLedger, task_by_id: dict[str, Task]) -> None:
+        replacements = TopologicalSorter()
         for task in ledger.tasks:
             supersedes = {ref for ref, _ in self._refs(task.values("Supersedes"))}
             superseded_by = {ref for ref, _ in self._refs(task.values("Superseded-By"))}
@@ -1088,10 +1202,14 @@ class Validator:
                         task.line,
                         f"{task.task_id} supersedes {old_id}, but the reverse Superseded-By link is missing",
                     )
-            for new_id in superseded_by:
+            for new_id in sorted(superseded_by):
                 new = task_by_id.get(new_id)
                 if new is None:
                     continue
+                # Only the old -> new direction belongs in the graph. E061
+                # already reports self-references.
+                if new_id != task.task_id:
+                    replacements.add(new_id, task.task_id)
                 reverse = {ref for ref, _ in self._refs(new.values("Supersedes"))}
                 if task.task_id not in reverse:
                     self.error(
@@ -1107,6 +1225,15 @@ class Validator:
                     task.line,
                     f"superseded task {task.task_id} lacks a task-ID Superseded-By link",
                 )
+
+        try:
+            replacements.prepare()
+        except CycleError as exc:
+            cycle = exc.args[1]
+            self.error(
+                "E113", ledger.path, task_by_id[cycle[0]].line,
+                f"supersession cycle: {' -> '.join(cycle)}",
+            )
 
     def _validate_file_bindings(self, ledger: ParsedLedger) -> None:
         for task in ledger.tasks:
@@ -1136,7 +1263,46 @@ class Validator:
                         f"{task.task_id} references missing implementation path {path_part}",
                     )
 
+    def _dependency_refs(self, task: Task) -> list[tuple[str, int]]:
+        if task.marker == "-":
+            return self._refs(task.values("Superseded-By"))
+        return self._refs([*task.values("Requires"), *task.values("Blocked-By")])
+
+    def _validate_completed_dependencies(self, ledger: ParsedLedger) -> None:
+        """Check explicit ordering, independently of which evidence is current."""
+        terminal = {t.task_id: t for t in ledger.tasks if t.marker in {"x", "-"}}
+        edges = {key: [ref for ref, _ in self._dependency_refs(task)]
+                 for key, task in terminal.items()}
+        unresolved = {}
+        try:
+            for key in TopologicalSorter(edges).static_order():
+                if key not in terminal:
+                    unresolved[key] = key
+                    continue
+                for ref in edges[key]:
+                    if ref in unresolved:
+                        unresolved[key] = unresolved[ref]
+                        if terminal[key].marker == "x":
+                            self.error("E062", ledger.path, terminal[key].line,
+                                       f"{key} completed before {unresolved[key]} (via {ref})")
+                        break
+        except CycleError as exc:
+            cycle = exc.args[1]
+            # E113 already diagnoses a cycle made entirely of replacements.
+            if any(terminal[key].marker == "x" for key in cycle):
+                self.error("E062", ledger.path, terminal[cycle[0]].line,
+                           f"completed prerequisite cycle: {' -> '.join(cycle)}")
+
     def _validate_completion(self, ledger: ParsedLedger) -> None:
+        self._validate_completed_dependencies(ledger)
+        if (self.root / ".git").exists():
+            tracked = self._run_git(["--literal-pathspecs", "ls-files", "-z", "--", *GENERATED_PATHS])
+            if tracked is None:
+                self.error("E064", ledger.path, 1, "cannot inspect Git index for generated DSM output")
+            elif tracked:
+                name = os.fsdecode(tracked.split(b"\0", 1)[0])
+                self.error("E064", ledger.path, 1,
+                           f"generated DSM output in Git index: {name!r}; review ownership and retention")
         state = ledger.header.get("State")
         phase = ledger.header.get("Phase")
         if state and state.value == "COMPLETE":
@@ -1156,6 +1322,317 @@ class Validator:
                     phase.line,
                     "HUMAN_VERIFICATION phase has no [H] human-verification task",
                 )
+
+    def _validate_human_target(self, path: Path, gate: Task) -> None:
+        targets = gate.values("Human-Target")
+        if (len(targets) != 1 or self._placeholder(targets[0].value)
+                or targets[0].value.casefold() in {
+                    "unknown", "none", "n/a", "pending", "latest", "current", "head",
+                }):
+            self.error("E137", path, gate.line,
+                       f"{gate.task_id} requires one concrete Human-Target (exact review identity)")
+        elif targets[0].value.startswith("HEAD="):
+            self._validate_repository_state_value(path, targets[0], gate.task_id)
+
+    def _checkpoint(self) -> str:
+        """Resolve an explicit object ID, never a branch, reflog or replacement."""
+        ref = self.against or ""
+        if not re.fullmatch(r"[0-9a-fA-F]{7,64}", ref):
+            raise ValueError("supply a trusted commit ID (7–64 hexadecimal characters)")
+        if self._run_git(["rev-parse", "--show-prefix"]) != b"\n":
+            raise ValueError("comparison requires a Git worktree root")
+        raw = self._run_git(["--no-replace-objects", "rev-parse", "--verify", f"{ref}^{{commit}}"])
+        base = raw.decode("ascii").strip() if raw else ""
+        if not base.startswith(ref.lower()) or self._run_git(
+            ["--no-replace-objects", "merge-base", "--is-ancestor", base, "HEAD"]
+        ) is None:
+            raise ValueError("commit is unavailable, ambiguous or outside the current ancestry")
+        return base
+
+    def _checkpoint_lines(self, base: str, path: Path) -> list[str]:
+        name = path.relative_to(self.root).as_posix()
+        data = self._run_git(["--no-replace-objects", "cat-file", "blob", f"{base}:{name}"])
+        if data is None:
+            raise ValueError(f"cannot read {name} at {base}")
+        return data.decode("utf-8").splitlines()
+
+    def _transition_records(self, base: str) -> list[ParsedLedger]:
+        """Read only changed Markdown records. Never give credit for a pre-existing copy."""
+        changes = self._run_git([
+            "--no-replace-objects", "diff", "--name-status", "--no-renames", "--no-ext-diff",
+            "-z", base, "--", "records/",
+        ])
+        if changes is None:
+            raise ValueError("cannot compare records/ with checkpoint")
+        entries = changes.split(b"\0")
+        if entries[-1] or len(entries) % 2 != 1:
+            raise ValueError("incomplete Git archive listing")
+        records = []
+        for status, name in zip(entries[::2], entries[1::2]):
+            path = self.root / os.fsdecode(name)
+            if path.suffix.lower() != ".md":
+                continue
+            if status == b"D":
+                lines = []
+            else:
+                if path.resolve() != path or not path.is_file():
+                    raise ValueError(f"expected regular local archive: {path}")
+                lines = path.read_text(encoding="utf-8").splitlines()
+            record = self._ledger_from_lines(path, lines, {}, archive=True)
+            if status != b"A":
+                old = self._ledger_from_lines(
+                    path, self._checkpoint_lines(base, path), {}, archive=True
+                )
+                existing = {task.task_id: task for task in record.tasks}
+                if len(existing) != len(record.tasks):
+                    self.error("E164", path, 1, "duplicate task ID in changed archive")
+                for prior in old.tasks:
+                    current = existing.get(prior.task_id)
+                    if current is None:
+                        self.error("E164", path, 1, f"archived {prior.task_id} removed")
+                    else:
+                        self._compare_task(path, prior, current, archived=True)
+                for request, block in old.intent.items():
+                    if record.intent.get(request) != block:
+                        self.error("E164", path, 1, f"archived request {request} changed")
+                old_ids = {task.task_id for task in old.tasks}
+                record.tasks = [task for task in record.tasks if task.task_id not in old_ids]
+                for request in old.intent:
+                    record.intent.pop(request, None)
+            records.append(record)
+        return records
+
+    def _compare_task(
+        self, path: Path, old: Task, new: Task, *, archived: bool, reviewed: bool = False
+    ) -> None:
+        key = old.task_id
+        if archived:
+            if (old.marker not in {"x", "-"} or old.marker != new.marker
+                    or old.title != new.title or old.continuations != new.continuations
+                    or {k: old.strings(k) for k in old.fields} != {k: new.strings(k) for k in new.fields}):
+                self.error("E164", path, new.line,
+                           f"{key} must be resolved live before an unchanged archive move")
+        elif old.kind == "D" and old.marker not in {"x", "-"}:
+            # Additive notes are ordinary progress. Surface losses even in
+            # project-specific fields, including wrapped constraints.
+            lost = []
+            for name in old.fields.keys() | old.continuations.keys():
+                if name in REFERENCE_FIELDS:
+                    before = {ref for ref, _ in self._refs(old.values(name))}
+                    after = {ref for ref, _ in self._refs(new.values(name))}
+                    if before - after:
+                        continue  # W162 reports the specific removed link below.
+                if any(Counter(a) - Counter(b) for a, b in zip(old.content(name), new.content(name))):
+                    lost.append(name or "text")
+            if old.title != new.title:
+                lost.append("title")
+            if lost:
+                self.warning("W161", path, new.line,
+                             f"{key} changed {', '.join(sorted(lost))}; reconcile the original duty")
+        if old.kind in {"R", "P"}:
+            fields = ("Requirement", "Source", "Acceptance", "Constraints", "Authorization", "Permission")
+            changed = [name for name in fields if old.content(name) != new.content(name)]
+            if old.title != new.title:
+                changed.append("title")
+            if changed:
+                message = f"{key} changed {', '.join(changed)}; compare with the original instruction"
+                if archived:
+                    self.error("E164", path, new.line, message)
+                elif changed == ["title"] and (
+                    old.title + "." == new.title or new.title + "." == old.title
+                ):
+                    self.add("INFO", "I161", path, new.line, message)
+                elif reviewed:
+                    self.error("E166", path, new.line,
+                               f"{message}; preserve the reviewed requirement and use a new gate")
+                else:
+                    self.warning("W161", path, new.line, message)
+
+        for name in sorted(REFERENCE_FIELDS):
+            before = {ref for ref, _ in self._refs(old.values(name))}
+            after = {ref for ref, _ in self._refs(new.values(name))}
+            removed = before - after
+            if removed:
+                self.warning("W162", path, new.line,
+                             f"{key} removed {name}: {', '.join(sorted(removed))}; review scope")
+        if (old.marker == "-") != (new.marker == "-"):
+            self.warning("W163", path, new.line, f"{key} changed supersession; review replacement scope")
+
+        if old.kind == "V":
+            if old.marker == "x":
+                added = ({ref for ref, _ in self._refs(new.values("Covers"))}
+                         - {ref for ref, _ in self._refs(old.values("Covers"))})
+                if added:
+                    self.error("E165", path, new.line,
+                               f"{key} extended prior coverage; record a new check for {', '.join(sorted(added))}")
+            # A failed run remains evidence even while the task is unresolved.
+            fields = ("Result", "External-Conclusion", "Historical-Result")
+            if old.marker == "x" or old.values("Result") or old.values("External-Conclusion"):
+                fields += ("Command", "Oracle", "Expected", "Limitations", "Repository-State",
+                           "External-Provider", "External-Run-ID", "Target-Identity", "Required-Checks",
+                           "Gate", "Evidence-Mode", "Evidence-Source")
+            for name in fields:
+                if name in old.fields and old.content(name) != new.content(name):
+                    self.error("E165", path, new.line,
+                               f"{key} rewrites {name}; preserve the execution and add new evidence")
+
+        if old.kind == "H":
+            if old.marker == "H" and new.marker not in {"H", "x", "-"}:
+                self.error("E166", path, new.line, f"{key} lost its pending human gate")
+            protected = ("Human-Target", "Verification", "Covers", "Requires", "Blocked-By")
+            decided = old.marker == "x" or any(
+                old.values(name) for name in ("Human-Decision", "Decision-Source", "Result")
+            )
+            if decided:
+                protected += ("Human-Decision", "Decision-Source", "Result", "Accepted-Scope", "Limitations")
+            changed = {name for name in protected if old.content(name) != new.content(name)}
+            if old.title != new.title or (old.marker == "x" and new.marker != "x"):
+                changed.add("gate")
+            if changed:
+                if decided or new.marker == "x":
+                    self.error("E166", path, new.line,
+                               f"{key} changed the reviewed target or scope; retain the original "
+                               "decision and obtain review of the new target")
+                elif old.values("Human-Target") or changed != {"Human-Target"}:
+                    self.warning("W164", path, new.line, f"{key} human target or scope changed")
+
+    def _validate_archive_moves(
+        self, old: dict[str, Task], live: dict[str, Task],
+        archived: dict[str, tuple[Path, Task]],
+    ) -> None:
+        combined = {key: task for key, (_, task) in archived.items()}
+        combined.update(live)
+        check_links = False
+        for key, (path, task) in archived.items():
+            if key in live or key not in old:
+                continue
+            fragment = ParsedLedger(path, {}, {}, [task])
+            if task.marker == "-":
+                self._validate_references(fragment, combined)
+                check_links = True
+            elif task.marker == "x" and old[key].marker != "x":
+                # Do not let a fragment bypass the normal checks on closeout.
+                if task.kind in {"R", "P"}:
+                    self._validate_references(fragment, combined)
+                    self._validate_evidence_coverage(fragment, combined)
+                elif task.kind == "V":
+                    self.error("E164", path, task.line,
+                               f"{key} must be verified live before archival")
+        if check_links:
+            self._validate_supersession(
+                ParsedLedger(self.root / "TASKS.md", {}, {}, list(combined.values())), combined
+            )
+
+    def _validate_transition(self, ledger: ParsedLedger, live: dict[str, Task]) -> None:
+        if self.against is None:
+            return
+        try:
+            base = self._checkpoint()
+            lines = self._checkpoint_lines(base, ledger.path)
+            header = self._header_from_lines(ledger.path, lines)
+            if (header is None or "Milestone" not in header or "State" not in header
+                    or not MILESTONE_RE.fullmatch(header["Milestone"].value)
+                    or header["State"].value not in ALLOWED_MILESTONE_STATES):
+                raise ValueError("invalid checkpoint TASKS.md header")
+            prior = self._ledger_from_lines(ledger.path, lines, header)
+            old = self._validate_task_identity(prior)
+            active = header.get("Active-Request")
+            if header["State"].value in {"ACTIVE", "BLOCKED"} and (
+                not active or active.value not in prior.requests
+            ):
+                raise ValueError("missing active request at checkpoint")
+            records = self._transition_records(base)
+            status = self.root / "STATUS.md"
+            past_status = self._checkpoint_lines(base, status)
+            previous = self._header_from_lines(status, past_status)
+            missing = FieldValue("", 0)
+            if previous is None or any(
+                header.get(key, missing).value != previous.get(key, missing).value
+                for key in ("Milestone", "State", "Phase", "Active-Request")
+            ):
+                raise ValueError("inconsistent state headers at checkpoint")
+            now_status = status.read_text(encoding="utf-8").splitlines()
+        except (OSError, ValueError, RuntimeError) as exc:
+            self.error("E160", ledger.path, 1, f"cannot compare checkpoint: {exc}")
+            return
+        self.compared_commit = base
+        if past_status != now_status:
+            self.add("INFO", "I160", status, 1,
+                     "status changed; reconcile the next action with the request before resuming")
+        if (previous.get(EXPERIENCE_FIELD, missing).value != "ENABLED"
+                and self._experience_retrieval == "ENABLED"):
+            self.warning("W161", status, 1, "review newly enabled experience retrieval")
+
+        archived: dict[str, tuple[Path, Task]] = {}
+        intents = {}
+        for record in records:
+            for request, block in record.intent.items():
+                if request in intents:
+                    self.error("E164", record.path, 1, f"ambiguous archive for {request}")
+                intents[request] = block
+            for task in record.tasks:
+                if task.task_id in archived:
+                    self.error("E164", record.path, task.line, f"ambiguous archive for {task.task_id}")
+                archived[task.task_id] = (record.path, task)
+
+        for request, block in prior.intent.items():
+            current = ledger.intent.get(request, intents.get(request))
+            if current == block:
+                continue
+            if any(line.startswith("Objective:") for line in block[1:]) and (
+                not current or not any(line.startswith("Objective:") for line in current[1:])
+            ):
+                self.error("E161", ledger.path, 1, f"{request} lost its recorded objective")
+            else:
+                self.warning("W161", ledger.path, ledger.requests.get(request, 1),
+                             f"{request} request text changed; reconcile with the user instruction")
+        for request in ledger.requests.keys() - prior.requests.keys():
+            if not any(line.startswith("Objective:") for line in ledger.intent[request][1:]):
+                self.warning("W161", ledger.path, ledger.requests[request],
+                             f"new request {request} lacks an explicit Objective")
+
+        destinations = dict(archived)
+        destinations.update({key: (ledger.path, task) for key, task in live.items()})
+        self._validate_archive_moves(old, live, archived)
+        # Stable links alone cannot preserve what the human actually reviewed.
+        reviewed = {
+            ref for _, gate in destinations.values() if gate.kind == "H" and gate.marker == "x"
+            for ref, _ in self._refs(gate.values("Covers"))
+        }
+        for key, task in old.items():
+            if key not in destinations:
+                self.error("E162", ledger.path, 1,
+                           f"{key} disappeared; preserve it live or stage its records/ archive")
+                continue
+            path, current = destinations[key]
+            self._compare_task(path, task, current, archived=key not in live, reviewed=key in reviewed)
+        # A new check in the same group reduces review noise but does not
+        # establish that it proves this particular derived task.
+        checked_groups = {
+            t.request for key, t in live.items()
+            if t.kind in {"V", "H"} and t.marker == "x"
+            and (key not in old or old[key].marker != "x")
+        }
+        for key, task in live.items():
+            if task.kind != "D" or task.marker != "x" or (key in old and old[key].marker == "x"):
+                continue
+            if key in old and task.request not in checked_groups:
+                self.warning("W167", ledger.path, task.line,
+                             f"{key} closed without new verification in {task.request}; inspect evidence")
+            else:
+                self.add("INFO", "I167", ledger.path, task.line,
+                         f"{key} newly complete; reconcile with the actual work and evidence")
+        for key, (path, task) in destinations.items():
+            if task.kind != "H" or task.marker != "x" or (key in old and old[key].marker == "x"):
+                continue
+            self._validate_human_target(path, task)
+            if (task.strings("Human-Decision") != ["ACCEPTED"] or
+                    len(task.values("Decision-Source")) != 1 or
+                    self._placeholder(task.strings("Decision-Source")[0])):
+                self.error("E166", path, task.line, f"{key} lacks a single acceptance and source")
+            self.warning("W166", path, task.line,
+                         f"{key} new acceptance; independently verify the human decision, "
+                         "target and scope before relying on it")
 
     MATERIAL_EXCLUDES = (
         "STATUS.md",
@@ -1257,7 +1734,11 @@ class Validator:
             digest.update(b"\0")
             if stat.S_ISLNK(info.st_mode):
                 digest.update(b"SYMLINK\0")
-                digest.update(os.readlink(full_path).encode("utf-8", errors="surrogateescape"))
+                try:
+                    target = os.readlink(full_path)
+                except OSError:
+                    return None
+                digest.update(target.encode("utf-8", errors="surrogateescape"))
             elif stat.S_ISREG(info.st_mode):
                 digest.update(b"FILE\0")
                 try:
@@ -1297,6 +1778,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="treat warnings, including stale repository evidence, as failure",
     )
     parser.add_argument("--json", action="store_true", help="emit machine-readable diagnostics")
+    parser.add_argument("--against", help="compare with a trusted ancestor commit ID")
     parser.add_argument(
         "--target-schema",
         choices=[SUPPORTED_SCHEMA_VERSION],
@@ -1317,7 +1799,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"durable-state validator: directory does not exist: {root}", file=sys.stderr)
         return 2
 
-    validator = Validator(root, strict=args.strict, target_schema=args.target_schema)
+    validator = Validator(root, strict=args.strict, target_schema=args.target_schema, against=args.against)
     if args.print_repository_state:
         try:
             print(validator.current_repository_state())
@@ -1332,13 +1814,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             "schema_version": SUPPORTED_SCHEMA_VERSION,
             "project": str(validator.root),
             "valid": not validator.failed(),
+            "experience_retrieval": validator.experience_retrieval,
             "strict": args.strict,
             "errors": sum(item.severity == "ERROR" for item in diagnostics),
             "warnings": sum(item.severity == "WARNING" for item in diagnostics),
             "diagnostics": [item.to_dict() for item in diagnostics],
         }
+        if args.against is not None:
+            payload["compared_commit"] = validator.compared_commit
         print(json.dumps(payload, indent=2, sort_keys=True))
     else:
+        if validator.compared_commit:
+            print(f"Compared against {validator.compared_commit}")
         for item in diagnostics:
             location = f"{item.path}:{item.line}" if item.line else item.path
             print(f"{item.severity} {item.code} {location}: {item.message}")

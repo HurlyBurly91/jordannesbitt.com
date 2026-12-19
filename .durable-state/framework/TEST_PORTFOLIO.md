@@ -1,11 +1,11 @@
 # Verification Portfolio Lifecycle
 
-Status: **normative for framework 1.2.5, schema 2**
+Status: **normative for framework 1.2.11, schema 2**
 
 Tests are maintained verification assets, not an append-only historical
-collection. Historical evidence must be preserved, but active execution
-obligations must be periodically rejustified against current contracts, risk,
-cost, assumptions, and demonstrated fault-detection value.
+collection. Historical results and required evidence must be preserved, but
+active execution obligations must be periodically rejustified against current
+contracts, risk, cost, assumptions, and demonstrated fault-detection value.
 
 This policy adds no durable-state lifecycle phase and requires no schema
 migration. Projects implement it with their existing test runner, project-owned
@@ -24,7 +24,8 @@ test or coherent group should record:
 - execution class and lifecycle status;
 - contract, current assumptions, and affected owners;
 - oracle class and whether it is independent of the implementation;
-- measured runtime and relevant resource constraints;
+- measured runtime, material output volume, peak scratch, retention cost and
+  relevant resource constraints;
 - known defects or mutations it uniquely detects, when known;
 - overlap, replacement, supersession, and retirement decisions;
 - qualification-set membership;
@@ -101,6 +102,8 @@ Perform a bounded portfolio review when any of these occurs:
 
 - Tier 3 cost exceeds or materially approaches the project's declared budget;
 - suite wall time or long-test count grows materially since the last review;
+- generated output or retention cost grows materially or exceeds its declared
+  bound (review affected producers under `ARTIFACT_LIFECYCLE.md`);
 - a human finds a defect that active qualification was expected to detect;
 - a canonical architecture, physics model, safety boundary, or major assumption
   changes;
@@ -157,6 +160,12 @@ known-bad identities, and the reason for consolidation or retirement. Do not
 rewrite old evidence to make a new portfolio appear cleaner.
 
 Preservation does not require permanent execution or permanent source retention.
+It also does not require every raw generated payload: distinguish immutable
+results from scratch and selected required evidence under `ARTIFACT_LIFECYCLE.md`.
+Do not hide failures or contradictory observations through selective retention.
+Pending human review, exact-file preservation contracts and required historical
+build/reproduction dependencies remain protected explicitly.
+
 Depending on reproducibility needs, a test may be:
 
 - kept active under a cheaper or clearer selection;

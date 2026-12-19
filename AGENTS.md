@@ -4,7 +4,7 @@ Framework-Policy: .durable-state/framework/AGENTS.md
 
 Before substantive work, read and obey the versioned framework policy above. This root file is project-owned specialization for the **experience-augmented durable-state architecture**. Project rules may narrow or extend the framework but may not silently weaken its durability, provenance, verification, security, evidence, or human-acceptance invariants.
 
-Do not edit `.durable-state/framework/` or `.durable-state/MANIFEST` during ordinary project work. They are updater-owned. The installed release is framework 1.2.5 / schema 2 from authoritative `HurlyBurly91/durable-state-machine` main commit `77aef9fdfdff892a4bd2d7caf0aff3eb6fb7e5e8`.
+Do not edit `.durable-state/framework/` or `.durable-state/MANIFEST` during ordinary project work. They are updater-owned. The installed release is framework 1.2.11 / schema 2 from authoritative `HurlyBurly91/durable-state-machine` main commit `ae7f05b7ddb799be734c060b18ef2d11296275a1`.
 
 ## Repository and product scope
 

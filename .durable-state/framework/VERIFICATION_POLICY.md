@@ -1,6 +1,6 @@
 # Risk-Proportionate Local Verification
 
-Status: **normative for framework 1.2.5, schema 2**
+Status: **normative for framework 1.2.11, schema 2**
 
 This policy governs verification selection, scheduling, and qualification. It
 does not alter task IDs, lifecycle phases, human judgment, source integrity, or
@@ -71,6 +71,12 @@ A verified `Vxx` states what actually passed at the recorded command and
 `Repository-State`. That historical fact remains immutable; its applicability
 to a later candidate is separate.
 
+The immutable result is also separate from raw-payload retention. Follow
+`ARTIFACT_LIFECYCLE.md`: preserve required evidence, failures, contradictory
+observations and decisive witnesses, without retaining every intermediate file.
+Existing exact-file preservation contracts remain binding. A missing required
+artifact or storage-truncated execution is incomplete verification, never PASS.
+
 During iteration, completed tasks in the active request, including completed
 `Vxx`, are historical rather than automatic current-evidence claims. Unfinished
 non-human work explicitly citing `Vxx` in `Requires`, `Blocked-By`,
@@ -90,17 +96,22 @@ qualification-set identity. Generate fresh evidence when needed rather than
 rewriting old PASS records. A focused human retest does not imply an unrelated
 retest-all cycle.
 
-No automatic source-dependency proof or historical evidence reclassification
-is introduced. Strict `W082` and `W083` remain blocking for explicitly current
-stale evidence. Contradictory or missing active-request metadata retains
-conservative freshness checking. A clean schema validator does not prove the
-application or qualification portfolio is sufficient.
+Strict validation blocks stale evidence (`W082`, `W083`) and unavailable
+freshness checks (`W081` for a missing revision, `W084` for a failed comparison
+or fingerprint). Migration-only `HISTORICAL_RECORDED` items cannot qualify
+current work (`E079`). Contradictory or missing active-request metadata retains
+conservative fingerprint checking. A clean schema validator does not prove
+the application or qualification portfolio is sufficient.
 
 ## Cost and acceptance
 
 At meaningful gates record actual commands, PASS or FAIL, oracle, coverage,
 limitations, candidate identity, elapsed Tier 1, Tier 2, and Tier 3 time, and
-the number of broad executions. Distinguish measured savings from projections.
+the number of broad executions. Include material output volume, peak scratch,
+retention cost and named downstream consumers in the existing resource review.
+Distinguish measured savings from projections. Large captures require effective
+capacity admission and bounded production under `ARTIFACT_LIFECYCLE.md`; do not
+reduce verification fidelity as a storage optimization.
 
 When a human-observed defect escapes active automated verification, treat that
 as evidence about the portfolio. Preserve the defect, identify why the old
