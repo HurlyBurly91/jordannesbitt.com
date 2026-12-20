@@ -1,6 +1,6 @@
 # Bounded Generated Artifacts
 
-Status: **normative for framework 1.2.11, schema 2**
+Status: **normative for framework 1.2.12, schema 2**
 
 Generated output is temporary by default. Retention requires a specific consumer
 or preservation reason. Current usable builds remain available, and required

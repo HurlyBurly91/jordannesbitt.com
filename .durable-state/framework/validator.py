@@ -93,11 +93,13 @@ class Validator(_core.Validator):
         task_by_id = self._validate_task_identity(ledger)
         self._validate_references(ledger, task_by_id)
         self._validate_evidence_coverage(ledger, task_by_id)
-        self._validate_verification_tasks(ledger, task_by_id, status_header)
+        claims = self._validate_transition(ledger, task_by_id)
+        self._validate_verification_tasks(ledger, task_by_id, status_header, claims)
         self._validate_async_external_verification(
             status_path,
             status_header,
             ledger,
+            claims,
         )
         self._validate_conclusions(ledger, task_by_id)
         self._validate_supersession(ledger, task_by_id)
@@ -109,7 +111,6 @@ class Validator(_core.Validator):
             ledger,
             task_by_id,
         )
-        self._validate_transition(ledger, task_by_id)
 
         return self._sorted_diagnostics()
 
@@ -139,6 +140,7 @@ class Validator(_core.Validator):
         status_path: Path,
         status: dict[str, FieldValue],
         ledger: ParsedLedger,
+        claims: set[str],
     ) -> None:
         phase = status.get("Phase")
         active_request = status.get("Active-Request")
@@ -196,10 +198,15 @@ class Validator(_core.Validator):
             self._require_task_field(ledger, task, "Limitations", "E142")
 
             if checkpoint is not None:
+                # A completed run retains its original suspension identity.
+                # Recheck on success at handoff, then use Repository-State
+                # for any later reuse of the verified result.
                 self._validate_repository_state_value(
                     ledger.path,
                     checkpoint,
                     task.task_id,
+                    check_freshness=(external_status is None or external_status.value != "COMPLETED"
+                                     or task.task_id in claims),
                 )
 
             if resume is not None and resume.value not in _ALLOWED_RESUME_MECHANISMS:

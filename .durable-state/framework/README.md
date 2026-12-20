@@ -109,7 +109,7 @@ The selected human gate and reused human evidence need a `Human-Target:`
 preservation across a handoff. Ordinary validation still works offline without
 a Git baseline. Neither mode grants permission to act.
 
-Framework **1.2.11 / schema 2** incorporates the 1.2.7–1.2.10 candidates,
+Framework **1.2.12 / schema 2** incorporates the 1.2.7–1.2.11 candidates,
 including the paired shorter policy and resume instructions. Read both and
 reconstruct the full ledger. Check transitive prerequisites before completion
 (`E062`, `E063`) and the Git index for generated output (`E064`). The
@@ -118,6 +118,9 @@ optional single-file review identity (`E138`, `E139`). Trusted comparisons
 also preserve derived duties, flag closures for inspection (`W167`, `I167`)
 and require live resolution before archival. A compatible update first runs
 this validator in strict mode. It never selects a trusted checkpoint.
+Use `--against` to check new evidence even on simultaneous closure,
+protect pending execution identities and compare staged archive contents.
+Keep the original checkpoints of completed external runs as history.
 
 Relevant framework-owned contracts:
 

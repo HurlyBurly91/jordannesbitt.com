@@ -109,7 +109,8 @@ Keep current coverage until replacement evidence, obsolescence or authorized
 risk decisions justify change. Uncertainty alone never permits demotion.
 
 Plan coverage before it affects implementation. Mark an `Rxx` or `Pxx` `[x]`
-only when every `Verified-By:` item is complete and its reverse `Covers:` agrees.
+only when every `Verified-By:` item is complete or fully replaced under
+`SCHEMAS.md` and its reverse `Covers:` agrees.
 Each V/H records `Gate:` (FUNCTIONAL, CONSTRAINT, INVARIANT, INTEGRATION,
 PRESENTATION or HUMAN). Functional success cannot establish other gates.
 

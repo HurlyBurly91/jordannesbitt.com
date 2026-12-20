@@ -1,6 +1,6 @@
 # Risk-Proportionate Local Verification
 
-Status: **normative for framework 1.2.11, schema 2**
+Status: **normative for framework 1.2.12, schema 2**
 
 This policy governs verification selection, scheduling, and qualification. It
 does not alter task IDs, lifecycle phases, human judgment, source integrity, or
@@ -88,6 +88,11 @@ including through completed checkpoints. A fresh summary does not make an old
 prerequisite fresh. Do not traverse old requirements' `Verified-By` coverage
 merely because they precede current work. Unselected human gates and unrelated
 historical results do not become current through this rule.
+
+With `--against`, newly completed tasks and completed tasks with changed
+evidence or prerequisite links also select evidence. This applies across
+requests, including simultaneous completion of a check and the requirement
+it covers. The comparison keeps the original historical results intact.
 
 Before presenting a human gate, identify the actual current qualification
 checks and list their `Vxx` tasks as explicit `Requires:` prerequisites of the

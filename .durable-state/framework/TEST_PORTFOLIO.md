@@ -1,6 +1,6 @@
 # Verification Portfolio Lifecycle
 
-Status: **normative for framework 1.2.11, schema 2**
+Status: **normative for framework 1.2.12, schema 2**
 
 Tests are maintained verification assets, not an append-only historical
 collection. Historical results and required evidence must be preserved, but

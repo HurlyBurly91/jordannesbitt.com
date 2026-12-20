@@ -45,6 +45,8 @@ TASK_LINE_RE = re.compile(
 )
 FIELD_RE = re.compile(r"^\s*(?:-\s+)?([A-Za-z][A-Za-z0-9-]*):\s*(.*?)\s*$")
 LIST_ITEM_RE = re.compile(r"^\s*-\s+(.+?)\s*$")
+LIST_MARKER_RE = re.compile(r"(?:[-+*]|\d{1,9}[.)]) +")
+FENCE_RE = re.compile(r"(`{3,}|~{3,})")
 HEADER_FIELD_RE = re.compile(r"^([A-Za-z][A-Za-z0-9-]*):\s*(.*?)\s*$")
 
 ALLOWED_MILESTONE_STATES = {"NOT_STARTED", "ACTIVE", "BLOCKED", "COMPLETE"}
@@ -185,7 +187,7 @@ class Validator:
         self._git_head: str | None = None
         self._material_dirty: bool | None = None
         self._worktree_fingerprints: dict[str, str] = {}
-        self._archive_cache: dict[str, str] = {}
+        self._archive_cache: dict[Path, dict[str, list[str]]] = {}
 
     def add(
         self,
@@ -224,12 +226,12 @@ class Validator:
         task_by_id = self._validate_task_identity(ledger)
         self._validate_references(ledger, task_by_id)
         self._validate_evidence_coverage(ledger, task_by_id)
-        self._validate_verification_tasks(ledger, task_by_id, status_header)
+        claims = self._validate_transition(ledger, task_by_id)
+        self._validate_verification_tasks(ledger, task_by_id, status_header, claims)
         self._validate_conclusions(ledger, task_by_id)
         self._validate_supersession(ledger, task_by_id)
         self._validate_file_bindings(ledger)
         self._validate_completion(ledger)
-        self._validate_transition(ledger, task_by_id)
 
         return self._sorted_diagnostics()
 
@@ -332,6 +334,38 @@ class Validator:
 
         return self._ledger_from_lines(path, lines, header)
 
+    @staticmethod
+    def _unfenced_lines(lines: list[str]) -> Iterable[tuple[int, str]]:
+        """Treat examples consistently in live state, moves and migration sources."""
+        fence = ""
+        # List markers establish content columns. The fence itself may start
+        # on a later line, with up to three additional spaces of indentation.
+        columns = [0]
+        for number, line in enumerate(lines, 1):
+            expanded = line.expandtabs(4)
+            text = expanded.strip()
+            indent = len(expanded) - len(expanded.lstrip())
+            if text:
+                while indent < columns[-1]:
+                    columns.pop()
+                    fence = ""  # A sibling outside this list ends its example.
+            if fence:
+                # A closing fence can be indented at most three columns
+                # relative to the containing list, even inside code samples.
+                if indent <= columns[-1] + 3 and text.startswith(fence) and not text.strip(fence[0]):
+                    fence = ""
+                continue
+            pos = indent
+            while marker := LIST_MARKER_RE.match(expanded, pos):
+                pos = marker.end()
+                columns.append(pos)
+            opening = FENCE_RE.match(expanded, pos)
+            if opening and not (opening[1][0] == "`" and "`" in expanded[opening.end():]):
+                # Backticks in the info string indicate inline code, not a fence.
+                fence = opening[1]
+                continue
+            yield number, line
+
     def _ledger_from_lines(
         self, path: Path, lines: list[str], header: dict[str, FieldValue], *, archive: bool = False
     ) -> ParsedLedger:
@@ -342,16 +376,12 @@ class Validator:
         current_request: str | None = None
         current_task: Task | None = None
         current_list_field: str | None = None
+        field_indent = 0
+        in_list = False
         in_inherited_section = False
-        in_fence = False
 
-        for line_number, raw in enumerate(lines, start=1):
+        for line_number, raw in self._unfenced_lines(lines):
             stripped = raw.strip()
-            if stripped.startswith("```"):
-                in_fence = not in_fence
-                continue
-            if in_fence:
-                continue
 
             request_match = REQUEST_HEADING_RE.match(raw) or FOLLOWUP_HEADING_RE.match(raw)
             if request_match:
@@ -389,6 +419,7 @@ class Validator:
                 )
                 tasks.append(current_task)
                 current_list_field = None
+                in_list = False
                 if archive:
                     continue  # A provenance record may contain a single task fragment.
                 if current_request is None and not (in_inherited_section and current_task.kind == "H"):
@@ -409,23 +440,41 @@ class Validator:
                     preamble.append(stripped)
                 continue
 
+            # An annotated item belongs to its enclosing field, even if
+            # its text starts with something that looks like another key.
+            indent = len(raw[:len(raw) - len(raw.lstrip())].expandtabs())
+            item = LIST_ITEM_RE.match(raw)
             field_match = FIELD_RE.match(raw)
+            if field_match and TASK_ID_RE.fullmatch(field_match[1]):
+                field_match = None  # A bare ID with a colon is still ambiguous.
+            # A peer "- Requires:" starts another field. A deeper
+            # "- Retention: ..." stays in the list. A wrapped label below
+            # an item is prose owned by that item, not a new list parent.
+            if (current_list_field and field_match and indent > field_indent
+                    and (item or in_list) and field_match[1] in {"Requires", "Blocked-By", "Superseded-By"}):
+                self.error("E063", path, line_number,
+                           f"{current_task.task_id} ambiguous nested {field_match[1]}; align with its peer fields")
+            if item and current_list_field and (
+                not field_match or indent > field_indent or (
+                    current_list_field == "Result" and field_match[1].upper() in {"PASS", "FAIL"}
+                )
+            ):
+                current_task.fields[current_list_field].append(FieldValue(item[1], line_number))
+                in_list = True
+                continue
+            if not item and in_list and indent > field_indent:
+                field_match = None
             if field_match:
                 key, value = field_match.groups()
                 current_list_field = key
+                field_indent = indent
+                in_list = False
                 if value:
                     current_task.fields.setdefault(key, []).append(
                         FieldValue(value=value, line=line_number)
                     )
                 else:
                     current_task.fields.setdefault(key, [])
-                continue
-
-            item_match = LIST_ITEM_RE.match(raw)
-            if item_match and current_list_field:
-                current_task.fields.setdefault(current_list_field, []).append(
-                    FieldValue(value=item_match.group(1), line=line_number)
-                )
                 continue
 
             if stripped and not raw.startswith((" ", "\t")):
@@ -668,22 +717,21 @@ class Validator:
         """Check an exact task declaration in an existing local archive."""
         if source is None or not source.value.startswith("records/"):
             return False
-        path = (self.root / source.value).resolve()
+        path = self.root / source.value
         try:
-            path.relative_to((self.root / "records").resolve())
-        except ValueError:
-            return False
-        if not path.is_file():
-            return False
-        key = str(path)
-        if key not in self._archive_cache:
-            try:
-                self._archive_cache[key] = path.read_text(encoding="utf-8")
-            except (OSError, UnicodeError):
+            if path.resolve() != path or not path.is_file():
                 return False
-        mark = re.escape(marker) if marker is not None else r"[ ~?Hx-]"
-        pattern = rf"(?m)^\s*-\s*\[{mark}\]\s+{re.escape(task_id)}(?=\s|$)"
-        return re.search(pattern, self._archive_cache[key]) is not None
+            if path not in self._archive_cache:
+                entries: dict[str, list[str]] = {}
+                for _, raw in self._unfenced_lines(path.read_text(encoding="utf-8").splitlines()):
+                    match = TASK_LINE_RE.match(raw)
+                    if match:
+                        entries.setdefault(match[2], []).append(match[1])
+                self._archive_cache[path] = entries
+        except (OSError, ValueError, RuntimeError):
+            return False
+        markers = self._archive_cache[path].get(task_id, [])
+        return len(markers) == 1 and (marker is None or markers[0] == marker)
 
     def _validate_references(self, ledger: ParsedLedger, task_by_id: dict[str, Task]) -> None:
         for task in ledger.tasks:
@@ -712,10 +760,59 @@ class Validator:
                             f"{task.task_id} may not reference itself through {field_name}",
                         )
 
+    def _verified_replacements(
+        self, original: Task, requirement: Task, task_by_id: dict[str, Task]
+    ) -> bool:
+        """Retain a superseded V and require every replacement to cover the same duty."""
+        if original.kind != "V" or original.marker != "-":
+            return False
+        linked = {ref for ref, _ in self._refs(requirement.values("Verified-By"))}
+        pending = [original]
+        seen = set()
+        completed = False
+        while pending:
+            task = pending.pop()
+            if task.task_id in seen:
+                continue  # The supersession graph independently rejects cycles (E113).
+            seen.add(task.task_id)
+            if task.marker == "x":
+                if task.values("Evidence-Mode"):
+                    return False
+                completed = True
+                continue
+            replacements = self._refs(task.values("Superseded-By"))
+            if task.marker != "-" or not replacements:
+                return False
+            for key, _ in replacements:
+                new = task_by_id.get(key)
+                if (not new or new.kind != "V" or key not in linked
+                        or requirement.task_id not in {ref for ref, _ in self._refs(new.values("Covers"))}
+                        or task.task_id not in {ref for ref, _ in self._refs(new.values("Supersedes"))}
+                        or new.strings("Gate") != task.strings("Gate")):
+                    return False
+                if any(new.content(name) != task.content(name) for name in
+                       ("Verification-Mode", "External-Provider", "Required-Checks")):
+                    return False
+                pending.append(new)
+        return completed
+
     def _validate_evidence_coverage(
         self, ledger: ParsedLedger, task_by_id: dict[str, Task]
     ) -> None:
+        # An execution can cover several requirements through one V. Reusing
+        # it under a different V can turn a prior failure into a false success,
+        # even across otherwise unrelated replacement chains.
+        runs: dict[tuple[str, str], str] = {}
         for task in ledger.tasks:
+            if task.kind == "V":
+                provider = task.first("External-Provider")
+                if provider:
+                    for run in task.values("External-Run-ID"):
+                        key = (provider.value, run.value)
+                        if key in runs:
+                            self.error("E073", ledger.path, run.line,
+                                       f"{task.task_id} reuses an external execution from {runs[key]}")
+                        runs[key] = task.task_id
             if task.kind in {"R", "P"}:
                 verified_by = self._refs(task.values("Verified-By"))
                 if task.marker == "x" and not verified_by:
@@ -745,7 +842,8 @@ class Validator:
                             line,
                             f"{target_id} does not list {task.task_id} in Covers",
                         )
-                    if task.marker == "x" and target.marker != "x":
+                    if (task.marker == "x" and target.marker != "x"
+                            and not self._verified_replacements(target, task, task_by_id)):
                         self.error(
                             "E073",
                             ledger.path,
@@ -851,7 +949,8 @@ class Validator:
         ledger: ParsedLedger,
         task_by_id: dict[str, Task],
         status_header: dict[str, FieldValue],
-    ) -> set[str] | None:
+        claims: set[str],
+    ) -> tuple[set[str], bool]:
         """Select evidence whose present-day applicability is explicitly claimed.
 
         Check V evidence explicitly referenced by unfinished non-human work,
@@ -864,8 +963,9 @@ class Validator:
         A selected human gate (explicit or sole pending) contributes evidence
         only during HUMAN_VERIFICATION. Follow explicit Requires/Blocked-By
         dependencies, but never import an old requirement's Verified-By chain.
-        None requests conservative fingerprint checks when the active request
-        is unavailable. That fallback does not assert reuse of archive records.
+        New claims in a trusted comparison are additional roots in any phase.
+        The second return value requests conservative fingerprint checks when
+        the active request is unavailable, without claiming archive reuse.
         """
         all_evidence = {
             task.task_id for task in ledger.tasks
@@ -873,21 +973,13 @@ class Validator:
         }
         active = ledger.header.get("Active-Request")
         status_active = status_header.get("Active-Request")
-        if (
-            active is None
-            or status_active is None
-            or active.value != status_active.value
-            or not REQUEST_RE.fullmatch(active.value)
-        ):
-            return None
-
-        request_tasks = [
-            task for task in ledger.tasks
-            if task.request == active.value
-            or task.request.startswith(active.value + "-F")
-        ]
-        if not request_tasks:
-            return None
+        request_tasks = []
+        if (active and status_active and active.value == status_active.value
+                and REQUEST_RE.fullmatch(active.value)):
+            request_tasks = [
+                task for task in ledger.tasks
+                if task.request == active.value or task.request.startswith(active.value + "-F")
+            ]
 
         # Completed work, including V records in this request, is historical
         # until unfinished work explicitly cites it as currently applicable.
@@ -897,6 +989,7 @@ class Validator:
             task for task in request_tasks
             if task.kind != "H" and task.marker not in {"x", "-"}
         ]
+        current_tasks.extend(task for task in ledger.tasks if task.task_id in claims)
 
         phase = status_header.get("Phase")
         selected = None
@@ -905,7 +998,7 @@ class Validator:
             if selected is not None:
                 current_tasks.append(selected)
 
-        current_evidence = {task.task_id for task in current_tasks if task.kind == "V"}
+        current_evidence = {task.task_id for task in current_tasks if task.task_id in all_evidence}
         for task in current_tasks:
             for field_name in (
                 "Requires", "Blocked-By", "Verified-By", "Conclusion-Evidence"
@@ -928,7 +1021,7 @@ class Validator:
                 pending.extend(task_by_id[key] for key, _ in self._refs(task.values("Superseded-By"))
                                if key in task_by_id)
                 continue
-            if task.kind == "H" and task is not selected:
+            if task.kind == "H" and task is not selected and task.task_id not in claims:
                 if task.marker == "x":
                     current_evidence.add(task.task_id)
                 continue
@@ -939,16 +1032,17 @@ class Validator:
                 if dependency is not None:
                     pending.append(dependency)
 
-        return current_evidence
+        return current_evidence, not request_tasks
 
     def _validate_verification_tasks(
         self,
         ledger: ParsedLedger,
         task_by_id: dict[str, Task],
         status_header: dict[str, FieldValue],
+        claims: set[str],
     ) -> None:
-        current_evidence_ids = self._current_evidence_ids(
-            ledger, task_by_id, status_header
+        current_evidence_ids, conservative = self._current_evidence_ids(
+            ledger, task_by_id, status_header, claims
         )
         for task in ledger.tasks:
             if task.kind not in {"V", "H"}:
@@ -993,7 +1087,7 @@ class Validator:
                             "E090", ledger.path, result_values[0].line,
                             f"verified V task {task.task_id} must record a PASS result",
                         )
-                    selected = current_evidence_ids is not None and task.task_id in current_evidence_ids
+                    selected = task.task_id in current_evidence_ids
                     mode = task.first("Evidence-Mode")
                     if mode is not None and mode.value == "HISTORICAL_RECORDED":
                         if selected:
@@ -1024,7 +1118,7 @@ class Validator:
                         repository_values = self._require_task_field(
                             ledger, task, "Repository-State", "E089"
                         )
-                        if len(repository_values) == 1 and (selected or current_evidence_ids is None):
+                        if len(repository_values) == 1 and (selected or conservative):
                             self._validate_repository_state_value(
                                 ledger.path, repository_values[0], task.task_id
                             )
@@ -1062,7 +1156,7 @@ class Validator:
                     )
 
     def _validate_repository_state_value(
-        self, path: Path, value: FieldValue, task_id: str
+        self, path: Path, value: FieldValue, task_id: str, *, check_freshness: bool = True
     ) -> None:
         text = value.value.strip()
         clean_match = re.fullmatch(
@@ -1080,6 +1174,8 @@ class Validator:
             )
             return
 
+        if not check_freshness:
+            return
         match = clean_match or dirty_match
         assert match is not None
         recorded_head = self.resolve_git_ref(match.group(1))
@@ -1237,7 +1333,13 @@ class Validator:
 
     def _validate_file_bindings(self, ledger: ParsedLedger) -> None:
         for task in ledger.tasks:
-            for item in task.values("Doc"):
+            # Legacy Bindings lists also carry concrete file references.
+            bindings = {name: list(task.values(name)) for name in ("Doc", "Implementation")}
+            for item in task.values("Bindings"):
+                match = FIELD_RE.match(item.value)
+                if match and match[1] in bindings:
+                    bindings[match[1]].append(FieldValue(match[2], item.line))
+            for item in bindings["Doc"]:
                 value = item.value.split("#", 1)[0].strip()
                 if self._placeholder(value):
                     continue
@@ -1250,7 +1352,7 @@ class Validator:
                     )
             if task.marker != "x":
                 continue
-            for item in task.values("Implementation"):
+            for item in bindings["Implementation"]:
                 value = item.value.strip()
                 if self._placeholder(value):
                     continue
@@ -1358,26 +1460,34 @@ class Validator:
 
     def _transition_records(self, base: str) -> list[ParsedLedger]:
         """Read only changed Markdown records. Never give credit for a pre-existing copy."""
-        changes = self._run_git([
-            "--no-replace-objects", "diff", "--name-status", "--no-renames", "--no-ext-diff",
-            "-z", base, "--", "records/",
-        ])
-        if changes is None:
-            raise ValueError("cannot compare records/ with checkpoint")
-        entries = changes.split(b"\0")
-        if entries[-1] or len(entries) % 2 != 1:
-            raise ValueError("incomplete Git archive listing")
+        # Inspect the union: an index-only edit can have an unchanged
+        # worktree, and an unstaged addition can complete a partial move.
+        changes = {}
+        for options in (["--cached"], []):
+            data = self._run_git([
+                "--no-replace-objects", "diff", "--name-status", "--no-renames", "--no-ext-diff",
+                *options, "-z", base, "--", "records/",
+            ])
+            if data is None:
+                raise ValueError("cannot compare records/ with checkpoint")
+            entries = data.split(b"\0")
+            if entries[-1] or len(entries) % 2 != 1:
+                raise ValueError("incomplete Git archive listing")
+            changes.update(zip(entries[1::2], entries[::2]))
         records = []
-        for status, name in zip(entries[::2], entries[1::2]):
+        for name, status in changes.items():
             path = self.root / os.fsdecode(name)
             if path.suffix.lower() != ".md":
                 continue
-            if status == b"D":
-                lines = []
-            else:
+            current = None
+            if path.exists() or path.is_symlink():
                 if path.resolve() != path or not path.is_file():
                     raise ValueError(f"expected regular local archive: {path}")
-                lines = path.read_text(encoding="utf-8").splitlines()
+                current = path.read_bytes()
+            staged = self._run_git(["--no-replace-objects", "cat-file", "blob", ":" + os.fsdecode(name)])
+            if staged != current:
+                self.error("E164", path, 1, "archive differs from index; stage the entire reviewed file")
+            lines = (current or b"").decode("utf-8").splitlines()
             record = self._ledger_from_lines(path, lines, {}, archive=True)
             if status != b"A":
                 old = self._ledger_from_lines(
@@ -1466,13 +1576,19 @@ class Validator:
                     self.error("E165", path, new.line,
                                f"{key} extended prior coverage; record a new check for {', '.join(sorted(added))}")
             # A failed run remains evidence even while the task is unresolved.
-            fields = ("Result", "External-Conclusion", "Historical-Result")
+            fields = {name for name in ("Result", "External-Conclusion", "Historical-Result")
+                      if name in old.fields}
+            execution = {"Command", "Oracle", "Expected", "Gate", "Verification-Mode",
+                         "External-Provider", "External-Run-ID", "Target-Identity",
+                         "Required-Checks", "Suspension-Checkpoint"}
+            if "EXTERNAL_ASYNC" in old.strings("Verification-Mode"):
+                # Progress can change wait metadata, never the execution itself.
+                fields.update(execution, {"Covers"})
             if old.marker == "x" or old.values("Result") or old.values("External-Conclusion"):
-                fields += ("Command", "Oracle", "Expected", "Limitations", "Repository-State",
-                           "External-Provider", "External-Run-ID", "Target-Identity", "Required-Checks",
-                           "Gate", "Evidence-Mode", "Evidence-Source")
-            for name in fields:
-                if name in old.fields and old.content(name) != new.content(name):
+                fields.update(execution, {"Limitations", "Repository-State", "Evidence-Mode",
+                                          "Evidence-Source", "External-Status", "External-Conclusion"})
+            for name in sorted(fields):
+                if old.content(name) != new.content(name):
                     self.error("E165", path, new.line,
                                f"{key} rewrites {name}; preserve the execution and add new evidence")
 
@@ -1505,6 +1621,8 @@ class Validator:
         check_links = False
         for key, (path, task) in archived.items():
             if key in live or key not in old:
+                self.error("E164", path, task.line,
+                           f"{key} must move from the checkpoint without a duplicate live ID")
                 continue
             fragment = ParsedLedger(path, {}, {}, [task])
             if task.marker == "-":
@@ -1523,9 +1641,10 @@ class Validator:
                 ParsedLedger(self.root / "TASKS.md", {}, {}, list(combined.values())), combined
             )
 
-    def _validate_transition(self, ledger: ParsedLedger, live: dict[str, Task]) -> None:
+    def _validate_transition(self, ledger: ParsedLedger, live: dict[str, Task]) -> set[str]:
+        """Check preservation and return live claims requiring current evidence."""
         if self.against is None:
-            return
+            return set()
         try:
             base = self._checkpoint()
             lines = self._checkpoint_lines(base, ledger.path)
@@ -1554,7 +1673,7 @@ class Validator:
             now_status = status.read_text(encoding="utf-8").splitlines()
         except (OSError, ValueError, RuntimeError) as exc:
             self.error("E160", ledger.path, 1, f"cannot compare checkpoint: {exc}")
-            return
+            return set()
         self.compared_commit = base
         if past_status != now_status:
             self.add("INFO", "I160", status, 1,
@@ -1622,10 +1741,16 @@ class Validator:
             else:
                 self.add("INFO", "I167", ledger.path, task.line,
                          f"{key} newly complete; reconcile with the actual work and evidence")
-        for key, (path, task) in destinations.items():
-            if task.kind != "H" or task.marker != "x" or (key in old and old[key].marker == "x"):
+        # Inspect new decisions independently of the lookup used for moves:
+        # a pending live gate must never hide a conflicting archived decision.
+        gates = [(ledger.path, task) for task in live.values() if task.kind == "H"]
+        gates.extend((record.path, task) for record in records for task in record.tasks if task.kind == "H")
+        for path, task in gates:
+            key = task.task_id
+            if task.marker != "x" or (key in old and old[key].marker == "x"):
                 continue
-            self._validate_human_target(path, task)
+            if path != ledger.path:
+                self._validate_human_target(path, task)
             if (task.strings("Human-Decision") != ["ACCEPTED"] or
                     len(task.values("Decision-Source")) != 1 or
                     self._placeholder(task.strings("Decision-Source")[0])):
@@ -1633,6 +1758,14 @@ class Validator:
             self.warning("W166", path, task.line,
                          f"{key} new acceptance; independently verify the human decision, "
                          "target and scope before relying on it")
+        return {
+            key for key, task in live.items() if task.marker == "x" and (
+                key not in old or old[key].marker != "x" or any(
+                    task.content(name) != old[key].content(name)
+                    for name in ("Verified-By", "Requires", "Blocked-By", "Conclusion-Evidence")
+                )
+            )
+        }
 
     MATERIAL_EXCLUDES = (
         "STATUS.md",

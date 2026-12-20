@@ -260,6 +260,15 @@ Each `Vxx` has at most one value each for `Result`, `Repository-State` and
 including list entries, are ambiguous even when identical (`E078`). Preserve
 distinct executions and decisions separately, including failed attempts.
 
+For an automated rerun, keep the original result and `Covers` links. Mark
+the original V `[-]`, name its replacement in `Superseded-By`, and give
+the new V the reciprocal `Supersedes`. List **both** IDs in the requirement's
+`Verified-By`. Every replacement branch must cover that same requirement
+at the same gate and end in a verified V with ordinary current evidence
+(`E073`). Human decisions never receive automated replacement credit.
+Review the change of supersession (`W163`) at handoff. See
+`ASYNC_EXTERNAL_VERIFICATION.md` for external execution identity.
+
 Automated evidence:
 
 ```markdown
@@ -359,8 +368,8 @@ Limitations:
   - Historical assertion only; not a current verification or independently reconstructed command
 ```
 
-The validator requires an exact `[x]` declaration of the same verification ID
-in the named archive. It cannot establish that the historical test actually ran
+The validator requires one exact `[x]` declaration of the same verification ID
+outside backtick or tilde fences in the named local archive. It cannot establish that the historical test actually ran
 or passed. This is **provenance preservation**, not a substitute for the normal
 `Command`, `Oracle`, `Expected`, and `Repository-State` required of new
 automated verification. New tests must never use `HISTORICAL_RECORDED`.
@@ -470,7 +479,14 @@ task description for context instead. Use inline IDs or Markdown list items:
     - M04-R3-H01
 ```
 
-Bare indented IDs in these fields or `Superseded-By:` are ambiguous (`E063`).
+Indent list items below their parent field. A colon inside an item, as in
+`    - M04-R3-H01: initial review`, keeps the item in that field. This rule
+also applies to requirement text, results and review scope. Use a separate
+field at the original indentation for the next key. Bare indented IDs in
+these fields or `Superseded-By:` are ambiguous (`E063`).
+Field keys at the same indentation are peers, including `- Requires:`
+after `- Verification:`. Further-indented notes beneath a list item
+belong to that list and do not change the parent of the next item.
 A completed task cannot depend on unfinished work, a pending decision or a
 cycle, including indirectly (`E062`). A superseded prerequisite redirects to
 **every** replacement. Terminal work still needs to satisfy its own evidence
@@ -813,14 +829,23 @@ checked. The existing material fingerprint deliberately excludes ledger files.
 * Archive only reviewed, independently closed work. Keep the heading and text
   before the first task with each archived request. Removing an objective
   (`E161`) or dropping any ID including a derived task (`E162`) fails.
-  For a move, **stage the archive first**. Only newly recorded task declarations in
+  For a move, **stage the entire archive first**. Changed Markdown records
+  must match their Git index bytes. Only newly recorded task declarations in
   changed, Git-tracked `records/**/*.md` files count, including direct children.
   Retain the original IDs, text and evidence. Keep unresolved items live.
-  A fenced example, unrelated old copy, ambiguous move or rewritten archived
+  A backtick or tilde fenced example (including inside a Markdown list),
+  unrelated old copy, ambiguous move or rewritten archived
   obligation cannot explain a deletion (`E164`). Complete resolution and
   review in live state first. A move must preserve the prior terminal marker,
   title, fields and continuation text. Check exact bytes, recoverability and
   independence separately. Keep anything needed for ongoing work live.
+  A new archived task must come from the checkpoint and leave live state.
+  A duplicate live ID cannot mask a new archived acceptance (`E164`, `W166`).
+* Validate every new completion against current evidence across all requests,
+  even when its requirement closes in the same handoff. Changes to completed
+  tasks' evidence and prerequisite links also trigger this check. A new PASS
+  must have an applicable fingerprint; migration-only history cannot supply
+  it (`E079`). Without a trusted pin, a snapshot cannot identify new closures.
 * Preserve results including failures, their execution details and accepted
   decision records and rejections (`E165`, `E166`). Extending the coverage
   of a previous PASS requires new evidence. Use a new V for a new run and a new H
@@ -829,6 +854,8 @@ checked. The existing material fingerprint deliberately excludes ledger files.
   different task. Record a human decision against the target presented
   for review. An acceptance appearing since the checkpoint requires independent
   confirmation (`W166`), including when first recorded in an archive.
+  Keep each pending external execution's identity, scope and checks unchanged
+  through completion (`E165`). See `ASYNC_EXTERNAL_VERIFICATION.md`.
 * Review changed request text, new groups without objectives, R/P titles,
   requirements, sources, permissions, retitled or reduced open derived duties,
   or newly enabled retrieval (`W161`),

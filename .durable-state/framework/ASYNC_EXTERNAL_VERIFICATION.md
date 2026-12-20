@@ -138,8 +138,26 @@ On resume:
    rules below.
 
 Do not silently substitute a rerun, a newer branch run, or another commit. If a
-provider creates a replacement execution, record the new ID explicitly and
-explain which run supersedes or complements the earlier one.
+provider creates a replacement execution, use a separate `Vxx` with the new
+ID. Preserve and resolve the original execution truthfully. Explain which
+run supersedes or complements the earlier one and update links explicitly.
+For a retry, retain the failed V, its original run identity and its
+`Covers`. Follow the reciprocal supersession and coverage steps in
+`SCHEMAS.md`. Require the same provider, gate and required checks on
+each replacement, with a distinct execution ID and its actual target.
+Use one V per provider and run ID across the ledger, including unsuccessful
+attempts. One execution can cover several requirements through `Covers`.
+Resolve every branch before closing the requirement. A changed contract
+needs a separate requirement and review.
+
+With `--against`, `E165` protects a pending execution through completion:
+mode, provider, run IDs, target, required checks, suspension checkpoint,
+command, oracle, expected result, gate and coverage. Wait metadata such as
+the next query mechanism can change. Pending checkpoints must remain fresh.
+A newly successful run in a handoff must also match its suspension state.
+Once recorded, terminal suspension checkpoints retain their original syntax
+and identity as history. Later evidence reuse checks the successful run's
+`Repository-State`. Keep failed executions even when the work moves on.
 
 At-least-once scheduler or webhook delivery must be safe. Reprocessing the same
 terminal event may confirm existing evidence but must not duplicate state
@@ -180,8 +198,7 @@ For a terminal non-success:
 - preserve logs/artifact references needed to diagnose the failure;
 - return to `FOLLOW_UP` or `IMPLEMENTATION` when correction is required;
 - persist a new derived repair task when the failure creates distinct work;
-- rerun or replace external verification only through an explicit new or
-  updated execution identity.
+- record reruns under a new task and execution identity.
 
 Missing, inaccessible, contradictory, or mismatched provider evidence is
 indeterminate, never passing.
